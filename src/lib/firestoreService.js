@@ -1,0 +1,2050 @@
+import {
+  collection,
+  doc,
+  getDocs,
+  getDoc,
+  addDoc,
+  updateDoc,
+  deleteDoc,
+  query,
+  where,
+  orderBy,
+  onSnapshot,
+  serverTimestamp,
+  setDoc,
+  limit,
+  increment
+} from 'firebase/firestore'
+import { db } from './firebase'
+import { getProfileImageByPosition } from './playerImages'
+
+// Coleções
+const COLLECTIONS = {
+  USERS: 'users',
+  MATCHES: 'matches',
+  MATCH_LISTS: 'matchLists',
+  STATS: 'stats',
+  SETTINGS: 'settings',
+  FINANCES: 'finances',
+  EVALUATIONS: 'evaluations',
+  MATCH_STATS: 'matchStats',
+  PODIUM: 'podium',
+  LINEUPS: 'lineups',
+  SCOREBOARDS: 'scoreboards',
+  LINEUP_CHAT: 'lineupChat',
+  DEBTS: 'debts'
+}
+
+// Controle de listeners ativos para evitar duplicações
+const activeListeners = new Map()
+
+// Função para gerenciar listeners únicos
+const createUniqueListener = (key, listenerFunction) => {
+  if (activeListeners.has(key)) {
+    const existingUnsubscribe = activeListeners.get(key)
+    existingUnsubscribe()
+    activeListeners.delete(key)
+  }
+  
+  const unsubscribe = listenerFunction()
+  
+  activeListeners.set(key, unsubscribe)
+  
+  return () => {
+    if (activeListeners.has(key)) {
+      const storedUnsubscribe = activeListeners.get(key)
+      storedUnsubscribe()
+      activeListeners.delete(key)
+    }
+  }
+}
+
+// Serviços de Usuários
+export const userService = {
+  async createUser(userData) {
+    try {
+      const docRef = await addDoc(collection(db, COLLECTIONS.USERS), {
+        ...userData,
+        isMember: userData.isMember || false,
+        memberExpirationDate: userData.memberExpirationDate || null,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      })
+      return { id: docRef.id, ...userData }
+    } catch (error) {
+      console.error('Erro ao criar usuário:', error)
+      throw error
+    }
+  },
+
+  async getUserByUsername(username) {
+    try {
+      const q = query(collection(db, COLLECTIONS.USERS), where('username', '==', username))
+      const querySnapshot = await getDocs(q)
+
+      if (querySnapshot.empty) {
+        return null
+      }
+
+      const doc = querySnapshot.docs[0]
+      return { id: doc.id, ...doc.data() }
+    } catch (error) {
+      console.error('Erro ao buscar usuário:', error)
+      throw error
+    }
+  },
+
+  async getUserByUid(uid) {
+    try {
+      const userDoc = await getDoc(doc(db, COLLECTIONS.USERS, uid))
+      if (userDoc.exists()) {
+        return { id: userDoc.id, ...userDoc.data() }
+      } else {
+        return null
+      }
+    } catch (error) {
+      console.error('Erro ao buscar usuário por UID:', error)
+      throw error
+    }
+  },
+
+  async getAllUsers() {
+    try {
+      const querySnapshot = await getDocs(collection(db, COLLECTIONS.USERS))
+      return querySnapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }))
+    } catch (error) {
+      console.error('Erro ao buscar usuários:', error)
+      throw error
+    }
+  },
+
+  async updateUser(userId, userData) {
+    try {
+      const userRef = doc(db, COLLECTIONS.USERS, userId)
+      await updateDoc(userRef, {
+        ...userData,
+        ...(userData.isMember !== undefined && { isMember: userData.isMember }),
+        ...(userData.memberExpirationDate !== undefined && { memberExpirationDate: userData.memberExpirationDate }),
+        updatedAt: serverTimestamp()
+      })
+      return { id: userId, ...userData }
+    } catch (error) {
+      console.error('Erro ao atualizar usuário:', error)
+      throw error
+    }
+  },
+
+  async deleteGuestUsers() {
+    try {
+      const now = new Date();
+      const q = query(
+        collection(db, COLLECTIONS.USERS),
+        where("isGuest", "==", true),
+        where("createdAt", "<", now)
+      );
+      const querySnapshot = await getDocs(q);
+      const batch = [];
+      querySnapshot.docs.forEach((doc) => {
+        batch.push(deleteDoc(doc.ref));
+      });
+      await Promise.all(batch);
+      console.log("Usuários convidados com data de criação anterior à data atual excluídos com sucesso.");
+      return { success: true };
+    } catch (error) {
+      console.error("Erro ao excluir usuários convidados:", error);
+      throw error;
+    }
+  },
+
+  async updateMemberStatus(userId, isMember, memberExpirationDate = null) {
+    try {
+      const userRef = doc(db, COLLECTIONS.USERS, userId);
+      await updateDoc(userRef, {
+        isMember: isMember,
+        memberExpirationDate: memberExpirationDate,
+        updatedAt: serverTimestamp()
+      });
+
+      if (isMember) {
+        const settings = await settingsService.getSettings();
+        const memberPrice = (settings.matchPrice || 0) * 4;
+        const userDoc = await getDoc(userRef);
+        const userData = userDoc.data();
+
+        await financeService.addTransaction({
+          amount: memberPrice,
+          description: `Adesão de sócio - ${userData.name}`,
+          type: 'income',
+          category: 'adesao socio',
+          playerId: userId,
+          playerName: userData.name,
+          isAutoGenerated: true
+        });
+      }
+      return { success: true };
+    } catch (error) {
+      console.error("Erro ao atualizar status de sócio:", error);
+      throw error;
+    }
+  },
+
+  async checkExpiredMembers() {
+    try {
+      const now = new Date();
+      const q = query(
+        collection(db, COLLECTIONS.USERS),
+        where("isMember", "==", true)
+      );
+      const querySnapshot = await getDocs(q);
+      
+      const expiredMembers = [];
+      querySnapshot.docs.forEach((doc) => {
+        const userData = doc.data();
+        if (userData.memberExpirationDate && new Date(userData.memberExpirationDate) < now) {
+          expiredMembers.push({ id: doc.id, ...userData });
+        }
+      });
+
+      // Atualizar sócios expirados para usuários comuns
+      for (const member of expiredMembers) {
+        await this.updateMemberStatus(member.id, false, null);
+        console.log(`Sócio expirado removido: ${member.name}`);
+      }
+
+      return { success: true, expiredCount: expiredMembers.length };
+    } catch (error) {
+      console.error("Erro ao verificar sócios expirados:", error);
+      throw error;
+    }
+  },
+
+  async removeExpiredMembers() {
+    try {
+      const now = new Date();
+      const q = query(
+        collection(db, COLLECTIONS.USERS),
+        where("isMember", "==", true)
+      );
+      const querySnapshot = await getDocs(q);
+      
+      const batch = [];
+      querySnapshot.docs.forEach((doc) => {
+        const userData = doc.data();
+        // Verifica se o sócio está expirado comparando as datas
+        if (userData.memberExpirationDate && new Date(userData.memberExpirationDate) < now) {
+          // Atualiza o status do sócio para false e remove a data de expiração
+          batch.push(updateDoc(doc.ref, {
+            isMember: false,
+            memberExpirationDate: null,
+            updatedAt: serverTimestamp()
+          }));
+          console.log(`Sócio expirado removido: ${userData.name} (ID: ${doc.id})`);
+        }
+      });
+
+      if (batch.length > 0) {
+        await Promise.all(batch);
+        console.log(`${batch.length} sócio(s) expirado(s) removido(s) com sucesso.`);
+      } else {
+        console.log("Nenhum sócio expirado encontrado para remover.");
+      }
+
+      return { success: true, removedCount: batch.length };
+    } catch (error) {
+      console.error("Erro ao remover sócios expirados:", error);
+      throw error;
+    }
+  },
+
+  onUsersChange(callback) {
+    return createUniqueListener('users', () => {
+      return onSnapshot(
+        collection(db, COLLECTIONS.USERS),
+        (snapshot) => {
+          const users = snapshot.docs.map(doc => ({
+            id: doc.id,
+            ...doc.data()
+          }))
+          callback(users)
+        },
+        (error) => {
+          console.error('Erro no listener de usuários:', error)
+        }
+      )
+    })
+  }
+}
+
+// Serviços de Configurações
+export const settingsService = {
+  async getSettings() {
+    try {
+      const settingsRef = doc(db, COLLECTIONS.SETTINGS, 'main')
+      const settingsDoc = await getDoc(settingsRef)
+
+      if (settingsDoc.exists()) {
+        return { id: settingsDoc.id, ...settingsDoc.data() }
+      } else {
+        const defaultSettings = {
+          courtName: 'Arena Fut 7',
+          courtAddress: 'Rua do Futebol, 123',
+          dayOfWeek: 'Quinta-feira',
+          matchTime: '20:00',
+          listOpenTime: '18:00',
+          listOpenDayOfWeek: 'Segunda-feira',
+          maxPlayers: 14,
+          maxGoalkeepers: 2,
+          matchPrice: 25,
+          rentPrice: 200,
+          createdAt: serverTimestamp()
+        }
+
+        await setDoc(settingsRef, defaultSettings, { merge: true })
+        return { id: 'main', ...defaultSettings }
+      }
+    } catch (error) {
+      console.error('Erro ao buscar configurações:', error)
+      throw error
+    }
+  },
+
+  async updateSettings(settings) {
+    try {
+      const settingsRef = doc(db, COLLECTIONS.SETTINGS, 'main')
+      await setDoc(settingsRef, {
+        ...settings,
+        updatedAt: serverTimestamp()
+      }, { merge: true })
+      return settings
+    } catch (error) {
+      console.error('Erro ao atualizar configurações:', error)
+      throw error
+    }
+  },
+
+  async setMatchFinished(isFinished = true) {
+    try {
+      const settingsRef = doc(db, COLLECTIONS.SETTINGS, 'main')
+      await setDoc(settingsRef, {
+        isMatchFinished: isFinished,
+        matchFinishedAt: isFinished ? serverTimestamp() : null,
+        updatedAt: serverTimestamp()
+      }, { merge: true })
+      return { success: true }
+    } catch (error) {
+      console.error('Erro ao marcar partida como finalizada:', error)
+      throw error
+    }
+  },
+
+  onSettingsChange(callback) {
+    return createUniqueListener('settings', () => {
+      const settingsRef = doc(db, COLLECTIONS.SETTINGS, 'main');
+      return onSnapshot(
+        settingsRef,
+        (docSnap) => {
+          if (docSnap.exists()) {
+            callback({ id: docSnap.id, ...docSnap.data() });
+          } else {
+            callback(null);
+          }
+        },
+        (error) => {
+          console.error('Erro no listener de configurações:', error);
+          callback(null);
+        }
+      );
+    });
+  }
+}
+
+// Serviços de Lista de Partidas
+export const matchListService = {
+  async createMatchList(data) {
+    try {
+      const docRef = await addDoc(collection(db, COLLECTIONS.MATCH_LISTS), {
+        ...data,
+        isActive: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      })
+      return { id: docRef.id, ...data }
+    } catch (error) {
+      console.error('Erro ao criar lista de partida:', error)
+      throw error
+    }
+  },
+
+
+
+  async addPlayerToList(userId, playerData) {
+    try {
+      const currentList = await this.getCurrentMatchList()
+      let listId
+      let players = []
+      let waitingList = []
+
+      if (currentList) {
+        listId = currentList.id
+        players = currentList.players || []
+        waitingList = currentList.waitingList || []
+      } else {
+        const newList = await this.createMatchList({ players: [], waitingList: [], isOpen: true })
+        listId = newList.id
+      }
+
+      const isInMainList = players.some(p => p.id === userId)
+      const isInWaitList = waitingList.some(p => p.id === userId)
+
+      if (isInMainList || isInWaitList) {
+        console.log("Jogador já está na lista.")
+        return { success: false, message: "Jogador já está na lista." }
+      }
+
+      const cleanPlayerData = {
+        id: playerData.id || userId,
+        name: playerData.name || '',
+        username: playerData.username || '',
+        position: playerData.position || '',
+        isPaid: playerData.isPaid || false,
+        isMember: playerData.isMember || false,
+        isAdmin: playerData.isAdmin || false,
+        joinedAt: playerData.joinedAt || Date.now(),
+        isGuest: playerData.isGuest || false,
+        invitedBy: playerData.invitedBy || null,
+        invitedByName: playerData.invitedByName || null,
+        originalName: playerData.originalName || null,
+        rating: playerData.rating || null,
+        profileImageUrl: playerData.profileImageUrl || null
+      }
+
+      const currentSettings = await settingsService.getSettings()
+      const maxPlayers = currentSettings.maxPlayers || 16
+      const maxGoalkeepers = currentSettings.maxGoalkeepers || 2
+
+      const linePlayers = players.filter(p => p.position !== 'Goleiro')
+      const goalkeepers = players.filter(p => p.position === 'Goleiro')
+
+      if (cleanPlayerData.position === 'Goleiro') {
+        if (goalkeepers.length < maxGoalkeepers) {
+          players.push(cleanPlayerData)
+        } else {
+          waitingList.push(cleanPlayerData)
+        }
+      } else {
+        if (linePlayers.length < maxPlayers) {
+          players.push(cleanPlayerData)
+        } else {
+          waitingList.push(cleanPlayerData)
+        }
+      }
+
+      const matchListRef = doc(db, COLLECTIONS.MATCH_LISTS, listId)
+      await updateDoc(matchListRef, { players, waitingList, updatedAt: serverTimestamp() })
+      return { success: true }
+    } catch (error) {
+      console.error("Erro ao adicionar jogador à lista:", error)
+      throw error
+    }
+  },
+
+  async removePlayerFromList(userId) {
+    try {
+      const currentList = await this.getCurrentMatchList()
+      if (!currentList) {
+        return { success: false, message: "Nenhuma lista ativa encontrada." }
+      }
+
+      const listId = currentList.id
+      let players = currentList.players || []
+      let waitingList = currentList.waitingList || []
+
+      const initialPlayersLength = players.length
+      const initialWaitingListLength = waitingList.length
+
+      players = players.filter(p => p.id !== userId)
+      waitingList = waitingList.filter(p => p.id !== userId)
+
+      if (players.length === initialPlayersLength && waitingList.length === initialWaitingListLength) {
+        console.log("Jogador não encontrado na lista.")
+        return { success: false, message: "Jogador não encontrado na lista." }
+      }
+
+      if (players.length < initialPlayersLength && waitingList.length > 0) {
+        const currentSettings = await settingsService.getSettings()
+        const maxPlayers = currentSettings.maxPlayers || 16
+        const maxGoalkeepers = currentSettings.maxGoalkeepers || 2
+
+        const linePlayersCount = players.filter(p => p.position !== 'Goleiro').length
+        const goalkeepersCount = players.filter(p => p.position === 'Goleiro').length
+
+        const promotedGoalkeeperIndex = waitingList.findIndex(p => p.position === 'Goleiro' && goalkeepersCount < maxGoalkeepers)
+        if (promotedGoalkeeperIndex !== -1) {
+          const promotedPlayer = waitingList.splice(promotedGoalkeeperIndex, 1)[0]
+          players.push({ ...promotedPlayer, isPaid: promotedPlayer.position === 'Goleiro' })
+        } else {
+          const promotedLinePlayerIndex = waitingList.findIndex(p => p.position !== 'Goleiro' && linePlayersCount < maxPlayers)
+          if (promotedLinePlayerIndex !== -1) {
+            const promotedPlayer = waitingList.splice(promotedLinePlayerIndex, 1)[0]
+            players.push({ ...promotedPlayer, isPaid: promotedPlayer.position === 'Goleiro' })
+          }
+        }
+      }
+
+      const matchListRef = doc(db, COLLECTIONS.MATCH_LISTS, listId)
+      await updateDoc(matchListRef, { players, waitingList, updatedAt: serverTimestamp() })
+      return { success: true }
+    } catch (error) {
+      console.error("Erro ao remover jogador da lista:", error)
+      throw error
+    }
+  },
+
+  async updatePlayerPayment(userId, isPaid) {
+    try {
+      const currentList = await this.getCurrentMatchList()
+      if (!currentList) {
+        return { success: false, message: "Nenhuma lista ativa encontrada." }
+      }
+
+      const listId = currentList.id
+      let players = currentList.players || []
+
+      const playerIndex = players.findIndex(p => p.id === userId)
+      if (playerIndex > -1) {
+        players[playerIndex].isPaid = isPaid
+      } else {
+        return { success: false, message: "Jogador não encontrado na lista principal." }
+      }
+
+      const matchListRef = doc(db, COLLECTIONS.MATCH_LISTS, listId)
+      await updateDoc(matchListRef, { players, updatedAt: serverTimestamp() })
+      return { success: true }
+    } catch (error) {
+      console.error("Erro ao atualizar pagamento do jogador:", error)
+      throw error
+    }
+  },
+
+  async togglePlayerPaymentStatus(playerId) {
+    try {
+      const currentList = await this.getCurrentMatchList()
+      if (!currentList) {
+        return { success: false, message: "Nenhuma lista ativa encontrada." }
+      }
+
+      const listId = currentList.id
+      let players = currentList.players || []
+
+      const playerIndex = players.findIndex(p => p.id === playerId)
+      if (playerIndex > -1) {
+        const player = players[playerIndex]
+        const newPaymentStatus = !player.isPaid
+        players[playerIndex].isPaid = newPaymentStatus
+
+        const matchListRef = doc(db, COLLECTIONS.MATCH_LISTS, listId)
+        await updateDoc(matchListRef, { players, updatedAt: serverTimestamp() })
+
+        // Obter o preço do jogo das configurações
+        const settings = await settingsService.getSettings()
+        const matchPrice = settings.matchPrice || 0
+
+        if (newPaymentStatus) {
+          // Se o jogador foi marcado como pago, adicionar transação
+          await financeService.addTransaction({
+            amount: matchPrice,
+            description: `Pagamento de jogo - ${player.name}`,
+            type: 'income',
+            category: 'pagamento jogo',
+            playerId: player.id,
+            playerName: player.name,
+            isAutoGenerated: true // Para identificar transações automáticas
+          })
+        } else {
+          // Se o jogador foi desmarcado como pago, remover a transação correspondente
+          await financeService.removeTransactionByPlayer(player.id, matchPrice)
+        }
+
+        return { success: true }
+      } else {
+        return { success: false, message: "Jogador não encontrado na lista principal." }
+      }
+    } catch (error) {
+      console.error("Erro ao alternar status de pagamento do jogador:", error)
+      throw error
+    }
+  },
+
+  async getCurrentMatchList() {
+    try {
+      const q = query(
+        collection(db, COLLECTIONS.MATCH_LISTS),
+        where('isActive', '==', true),
+        orderBy('createdAt', 'desc'),
+        limit(1)
+      )
+      const querySnapshot = await getDocs(q)
+
+      if (!querySnapshot.empty) {
+        const doc = querySnapshot.docs[0]
+        return { id: doc.id, ...doc.data() }
+      }
+
+      return null
+    } catch (error) {
+      console.error('Erro ao buscar lista atual:', error)
+      return null
+    }
+  },
+
+  async updateMatchList(matchListId, data) {
+    try {
+      const matchListRef = doc(db, COLLECTIONS.MATCH_LISTS, matchListId)
+      await updateDoc(matchListRef, {
+        ...data,
+        updatedAt: serverTimestamp()
+      })
+      return data
+    } catch (error) {
+      console.error('Erro ao atualizar lista:', error)
+      throw error
+    }
+  },
+
+  async clearPlayerList() {
+    try {
+      const currentList = await this.getCurrentMatchList();
+      if (!currentList) {
+        return { success: false, message: "Nenhuma lista ativa encontrada." };
+      }
+
+      const listId = currentList.id;
+      
+      // Obter todos os usuários sócios e goleiros titulares
+      const allUsers = await userService.getAllUsers();
+      const settings = await settingsService.getSettings();
+      
+      const memberPlayers = allUsers.filter(user => 
+        user.isMember || 
+        user.id === settings.goalkeeper1 || 
+        user.id === settings.goalkeeper2
+      );
+
+      // Limpar a lista atual e adicionar os sócios e goleiros titulares
+      const newPlayers = memberPlayers.map(member => ({
+        id: member.id,
+        name: member.name,
+        username: member.username,
+        position: member.position,
+        isPaid: member.position === 'Goleiro' ? true : false, // Goleiro sócio/titular não paga
+        isMember: member.isMember || false,
+        isAdmin: member.isAdmin || false,
+        joinedAt: Date.now(),
+        isGuest: false,
+        invitedBy: null,
+        invitedByName: null,
+        originalName: null,
+        rating: null,
+        profileImageUrl: member.profileImageUrl || null
+      }));
+
+      const matchListRef = doc(db, COLLECTIONS.MATCH_LISTS, listId);
+      await updateDoc(matchListRef, { players: newPlayers, waitingList: [], updatedAt: serverTimestamp() });
+      return { success: true };
+    } catch (error) {
+      console.error("Erro ao limpar a lista de jogadores:", error);
+      throw error;
+    }
+  },
+
+  onCurrentMatchListChange(callback) {
+    return createUniqueListener('currentMatchList', () => {
+      const q = query(
+        collection(db, COLLECTIONS.MATCH_LISTS),
+        where('isActive', '==', true),
+        orderBy('createdAt', 'desc'),
+        limit(1)
+      )
+
+      return onSnapshot(
+        q,
+        async (snapshot) => {
+          console.log('🔄 Lista de partidas atualizada:', snapshot.docs.length, 'documentos')
+          if (!snapshot.empty) {
+            const docData = snapshot.docs[0]
+            const matchListData = { id: docData.id, ...docData.data() }
+
+            try {
+              const playersWithImages = await Promise.all(
+                (matchListData.players || []).map(async (player) => {
+                  try {
+                    const userDocRef = doc(db, COLLECTIONS.USERS, player.id);
+                    const userDocSnap = await getDoc(userDocRef);
+                    if (userDocSnap.exists()) {
+                      const userData = userDocSnap.data();
+                      return { ...player, profileImageUrl: userData.profileImageUrl || null };
+                    }
+                  } catch (error) {
+                    console.warn('Erro ao buscar dados do usuário:', player.id, error);
+                  }
+                  return player;
+                })
+              );
+
+              const waitingListWithImages = await Promise.all(
+                (matchListData.waitingList || []).map(async (player) => {
+                  try {
+                    const userDocRef = doc(db, COLLECTIONS.USERS, player.id);
+                    const userDocSnap = await getDoc(userDocRef);
+                    if (userDocSnap.exists()) {
+                      const userData = userDocSnap.data();
+                      return { ...player, profileImageUrl: userData.profileImageUrl || null };
+                    }
+                  } catch (error) {
+                    console.warn('Erro ao buscar dados do usuário:', player.id, error);
+                  }
+                  return player;
+                })
+              );
+
+              console.log('✅ Dados da lista enriquecidos com imagens dos jogadores')
+              callback({ ...matchListData, players: playersWithImages, waitingList: waitingListWithImages });
+            } catch (error) {
+              console.warn('Erro ao enriquecer dados dos jogadores, usando dados básicos:', error);
+              callback(matchListData);
+            }
+          } else {
+            console.log('📭 Nenhuma lista de partidas ativa encontrada')
+            callback(null)
+          }
+        },
+        (error) => {
+          console.error('❌ Erro no listener de lista de partidas:', error)
+          callback(null)
+        }
+      )
+    })
+  }
+}
+
+// Serviços de Estatísticas
+export const statsService = {
+  async submitEvaluation(evaluationData) {
+    try {
+      const cleanEvaluationData = {
+        playerId: evaluationData.playerId || '',
+        playerName: evaluationData.playerName || '',
+        playerPosition: evaluationData.playerPosition || '',
+        stats: {
+          goals: evaluationData.stats?.goals || 0,
+          assists: evaluationData.stats?.assists || 0,
+          saves: evaluationData.stats?.saves || 0
+        },
+        ratingsReceived: evaluationData.ratingsReceived || {},
+        matchDate: evaluationData.matchDate || new Date().toISOString()
+      }
+
+      const docRef = await addDoc(collection(db, COLLECTIONS.EVALUATIONS), {
+        ...cleanEvaluationData,
+        status: 'pending',
+        createdAt: serverTimestamp()
+      })
+      return { id: docRef.id, ...cleanEvaluationData }
+    } catch (error) {
+      console.error('Erro ao submeter avaliação:', error)
+      throw error
+    }
+  },
+
+  async getPendingEvaluations() {
+    try {
+      const q = query(collection(db, COLLECTIONS.EVALUATIONS), where('status', '==', 'pending'))
+      const querySnapshot = await getDocs(q)
+      const evaluations = querySnapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }))
+      
+      // Filtrar apenas avaliações de usuários não convidados
+      const filteredEvaluations = []
+      for (const evaluation of evaluations) {
+        try {
+          const userDoc = await getDoc(doc(db, COLLECTIONS.USERS, evaluation.playerId))
+          if (userDoc.exists()) {
+            const userData = userDoc.data()
+            if (!userData.isGuest) {
+              filteredEvaluations.push(evaluation)
+            }
+          }
+        } catch (error) {
+          console.warn(`Erro ao verificar usuário ${evaluation.playerId}:`, error)
+          // Se não conseguir verificar, assume que não é convidado para manter compatibilidade
+          filteredEvaluations.push(evaluation)
+        }
+      }
+      
+      return filteredEvaluations
+    } catch (error) {
+      console.error('Erro ao buscar avaliações pendentes:', error)
+      throw error
+    }
+  },
+
+  async approveEvaluation(evaluationId) {
+    try {
+      const evaluationRef = doc(db, COLLECTIONS.EVALUATIONS, evaluationId)
+      await updateDoc(evaluationRef, { status: 'approved', updatedAt: serverTimestamp() })
+      return { success: true }
+    } catch (error) {
+      console.error('Erro ao aprovar avaliação:', error)
+      throw error
+    }
+  },
+
+  async rejectEvaluation(evaluationId) {
+    try {
+      const evaluationRef = doc(db, COLLECTIONS.EVALUATIONS, evaluationId)
+      await updateDoc(evaluationRef, { status: 'rejected', updatedAt: serverTimestamp() })
+      return { success: true }
+    } catch (error) {
+      console.error('Erro ao rejeitar avaliação:', error)
+      throw error
+    }
+  },
+
+  async updatePlayerStats(userId, stats) {
+    try {
+      const statsRef = doc(db, COLLECTIONS.STATS, userId)
+      const statsDoc = await getDoc(statsRef)
+
+      if (statsDoc.exists()) {
+        const currentStats = statsDoc.data()
+        const updatedStats = {
+          totalGames: (currentStats.totalGames || 0) + 1,
+          totalGoals: (currentStats.totalGoals || 0) + (stats.goals || 0),
+          totalAssists: (currentStats.totalAssists || 0) + (stats.assists || 0),
+          totalSaves: (currentStats.totalSaves || 0) + (stats.saves || 0),
+          totalRating: (currentStats.totalRating || 0) + (stats.rating || 0),
+          monthlyGames: (currentStats.monthlyGames || 0) + 1,
+          monthlyGoals: (currentStats.monthlyGoals || 0) + (stats.goals || 0),
+          monthlyAssists: (currentStats.monthlyAssists || 0) + (stats.assists || 0),
+          monthlySaves: (currentStats.monthlySaves || 0) + (stats.saves || 0),
+          monthlyRating: (currentStats.monthlyRating || 0) + (stats.rating || 0),
+          updatedAt: serverTimestamp()
+        }
+
+        await updateDoc(statsRef, updatedStats)
+        return updatedStats
+      } else {
+        const newStats = {
+          totalGames: 1,
+          totalGoals: stats.goals || 0,
+          totalAssists: stats.assists || 0,
+          totalSaves: stats.saves || 0,
+          totalRating: stats.rating || 0,
+          monthlyGames: 1,
+          monthlyGoals: stats.goals || 0,
+          monthlyAssists: stats.assists || 0,
+          monthlySaves: stats.saves || 0,
+          monthlyRating: stats.rating || 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        }
+
+        await setDoc(statsRef, newStats)
+        return newStats
+      }
+    } catch (error) {
+      console.error('Erro ao atualizar estatísticas:', error)
+      throw error
+    }
+  },
+
+  async getAllStats() {
+    try {
+      const querySnapshot = await getDocs(collection(db, COLLECTIONS.STATS))
+      return querySnapshot.docs.map(doc => ({
+        userId: doc.id,
+        ...doc.data()
+      }))
+    } catch (error) {
+      console.error('Erro ao buscar estatísticas:', error)
+      throw error
+    }
+  },
+
+  async updateEvaluation(evaluationId, data) {
+    try {
+      const evaluationRef = doc(db, COLLECTIONS.EVALUATIONS, evaluationId)
+      await updateDoc(evaluationRef, {
+        ...data,
+        updatedAt: serverTimestamp()
+      })
+      return { success: true }
+    } catch (error) {
+      console.error('Erro ao atualizar avaliação:', error)
+      throw error
+    }
+  },
+
+  async addStatsToUserRanking(userId, stats) {
+    try {
+      const userRef = doc(db, COLLECTIONS.USERS, userId)
+      const userDoc = await getDoc(userRef)
+
+      if (userDoc.exists()) {
+        const currentData = userDoc.data()
+        // Não atualizar stats para convidados
+        if (currentData.isGuest) {
+          console.log(`Não atualizando ranking para convidado ${userId}`)
+          return { success: true }
+        }
+
+        const currentStats = currentData.stats || {}
+        
+        // Força a temporada 2026 para novos registros a partir de agora
+        const currentYear = new Date().getFullYear()
+        const seasonKey = currentYear >= 2026 ? `season_${currentYear}` : 'season_2026'
+        const currentSeasonStats = currentStats[seasonKey] || { games: 0, goals: 0, assists: 0, saves: 0, wins: 0, draws: 0, losses: 0 }
+
+        const updatedStats = {
+          ...currentStats,
+          totalGames: (currentStats.totalGames || 0) + 1,
+          totalGoals: (currentStats.totalGoals || 0) + (stats.goals || 0),
+          totalAssists: (currentStats.totalAssists || 0) + (stats.assists || 0),
+          totalSaves: (currentStats.totalSaves || 0) + (stats.saves || 0),
+          totalWins: (currentStats.totalWins || 0) + (stats.win ? 1 : 0),
+          totalDraws: (currentStats.totalDraws || 0) + (stats.draw ? 1 : 0),
+          totalLosses: (currentStats.totalLosses || 0) + (stats.loss ? 1 : 0),
+          monthlyGames: (currentStats.monthlyGames || 0) + 1,
+          monthlyGoals: (currentStats.monthlyGoals || 0) + (stats.goals || 0),
+          monthlyAssists: (currentStats.monthlyAssists || 0) + (stats.assists || 0),
+          monthlySaves: (currentStats.monthlySaves || 0) + (stats.saves || 0),
+          [seasonKey]: {
+            games: (currentSeasonStats.games || 0) + 1,
+            goals: (currentSeasonStats.goals || 0) + (stats.goals || 0),
+            assists: (currentSeasonStats.assists || 0) + (stats.assists || 0),
+            saves: (currentSeasonStats.saves || 0) + (stats.saves || 0),
+            wins: (currentSeasonStats.wins || 0) + (stats.win ? 1 : 0),
+            draws: (currentSeasonStats.draws || 0) + (stats.draw ? 1 : 0),
+            losses: (currentSeasonStats.losses || 0) + (stats.loss ? 1 : 0)
+          }
+        }
+
+        await updateDoc(userRef, {
+          stats: updatedStats,
+          updatedAt: serverTimestamp()
+        })
+        
+        return { success: true }
+      } else {
+        console.warn(`Usuário ${userId} não encontrado para atualização de ranking.`)
+        return { success: false, message: `Usuário ${userId} não encontrado.` }
+      }
+    } catch (error) {
+      console.error("Erro ao adicionar estatísticas ao ranking:", error)
+      throw error
+    }
+  },
+
+  async addStatsToLastMatch(userId, stats) {
+    try {
+      const userRef = doc(db, COLLECTIONS.USERS, userId)
+      const userDoc = await getDoc(userRef)
+
+      // Sempre substituir as estatísticas da última partida, nunca somar
+      const lastMatchStats = {
+        goals: stats.goals || 0,
+        assists: stats.assists || 0,
+        saves: stats.saves || 0
+      };
+
+      if (userDoc.exists()) {
+        await updateDoc(userRef, {
+          lastMatchStats,
+          updatedAt: serverTimestamp()
+        })
+        return { success: true }
+      } else {
+        // Se o usuário não existe (pode ser um convidado), criar o documento de usuário
+        // Isso é importante para que as estatísticas da última partida sejam salvas para convidados
+        await setDoc(userRef, {
+          lastMatchStats: {
+            goals: stats.goals || 0,
+            assists: stats.assists || 0,
+            saves: 0
+          },
+          updatedAt: serverTimestamp(),
+          createdAt: serverTimestamp(),
+          isGuest: true, // Marcar como convidado
+          name: stats.playerName || 'Convidado', // Usar o nome do jogador da estatística
+          email: `${userId}@guest.com`, // Email fictício
+          phone: '',
+          birthDate: new Date(new Date().getFullYear() - 18, 0, 1).toISOString().split('T')[0], // 18 anos na data atual
+          position: stats.playerPosition || 'Jogador',
+          isAdmin: false,
+          isCaptain: false,
+          rating: 0,
+          totalGames: 0,
+          totalGoals: 0,
+          totalAssists: 0,
+          totalSaves: 0,
+          monthlyGames: 0,
+          monthlyGoals: 0,
+          monthlyAssists: 0,
+          monthlySaves: 0,
+          totalRating: 0,
+          monthlyRating: 0,
+          profileImageUrl: getProfileImageByPosition(stats.playerPosition || 'Jogador')
+        }, { merge: true });
+        return { success: true }
+      }
+    } catch (error) {
+      console.error("Erro ao adicionar estatísticas da última partida:", error)
+      throw error
+    }
+  }
+}
+
+// Serviços Financeiros
+export const financeService = {
+  async addTransaction(transaction) {
+    try {
+      const docRef = await addDoc(collection(db, COLLECTIONS.FINANCES), {
+        ...transaction,
+        createdAt: serverTimestamp()
+      })
+      return { id: docRef.id, ...transaction }
+    } catch (error) {
+      console.error('Erro ao adicionar transação:', error)
+      throw error
+    }
+  },
+
+  async getTransactions() {
+    try {
+      const q = query(collection(db, COLLECTIONS.FINANCES), orderBy('createdAt', 'desc'))
+      const querySnapshot = await getDocs(q)
+      return querySnapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }))
+    } catch (error) {
+      console.error('Erro ao buscar transações:', error)
+      return []
+    }
+  },
+
+  async getCurrentBalance() {
+    try {
+      const transactions = await this.getTransactions()
+      return transactions.reduce((balance, transaction) => {
+        return transaction.type === 'income'
+          ? balance + transaction.amount
+          : balance - transaction.amount
+      }, 0)
+    } catch (error) {
+      console.error('Erro ao calcular saldo:', error)
+      throw error
+    }
+  },
+
+  onTransactionsChange(callback) {
+    return createUniqueListener('transactions', () => {
+      const q = query(collection(db, COLLECTIONS.FINANCES), orderBy('createdAt', 'desc'))
+
+      return onSnapshot(
+        q,
+        (snapshot) => {
+          const transactions = snapshot.docs.map(doc => ({
+            id: doc.id,
+            ...doc.data()
+          }))
+          
+          callback(transactions)
+        },
+        (error) => {
+          console.error('Erro no listener de transações:', error)
+          callback([])
+        }
+      )
+    })
+  },
+
+  async updateTransaction(transactionId, transactionData) {
+    try {
+      const transactionRef = doc(db, COLLECTIONS.FINANCES, transactionId)
+      await updateDoc(transactionRef, {
+        ...transactionData,
+        updatedAt: serverTimestamp()
+      })
+      return { success: true }
+    } catch (error) {
+      console.error('Erro ao atualizar transação:', error)
+      throw error
+    }
+  },
+
+  async deleteTransaction(transactionId) {
+    try {
+      const transactionRef = doc(db, COLLECTIONS.FINANCES, transactionId)
+      await deleteDoc(transactionRef)
+      return { success: true }
+    } catch (error) {
+      console.error('Erro ao excluir transação:', error)
+      throw error
+    }
+  },
+
+  async addDebt(debtData) {
+    try {
+      const docRef = await addDoc(collection(db, COLLECTIONS.DEBTS), {
+        ...debtData,
+        status: 'pending',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      })
+      return { id: docRef.id, ...debtData }
+    } catch (error) {
+      console.error('Erro ao adicionar dívida:', error)
+      throw error
+    }
+  },
+
+  async getPlayerDebts(playerId) {
+    try {
+      const q = query(
+        collection(db, COLLECTIONS.DEBTS),
+        where('playerId', '==', playerId),
+        where('status', '==', 'pending'),
+        orderBy('createdAt', 'desc')
+      )
+      const querySnapshot = await getDocs(q)
+      return querySnapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }))
+    } catch (error) {
+      console.error('Erro ao buscar dívidas do jogador:', error)
+      return []
+    }
+  },
+
+  async getAllPendingDebts() {
+    try {
+      const q = query(
+        collection(db, COLLECTIONS.DEBTS),
+        where('status', '==', 'pending'),
+        orderBy('createdAt', 'desc')
+      )
+      const querySnapshot = await getDocs(q)
+      return querySnapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }))
+    } catch (error) {
+      console.error('Erro ao buscar todas as dívidas pendentes:', error)
+      return []
+    }
+  },
+
+  async payDebt(debtId, amount, isTotal = true) {
+    try {
+      const debtRef = doc(db, COLLECTIONS.DEBTS, debtId)
+      const debtDoc = await getDoc(debtRef)
+      
+      if (!debtDoc.exists()) throw new Error('Dívida não encontrada')
+      
+      const debtData = debtDoc.data()
+      const paidAmount = parseFloat(amount)
+      
+      if (isTotal || paidAmount >= debtData.amount) {
+        // Quitar total
+        await updateDoc(debtRef, {
+          status: 'paid',
+          paidAmount: debtData.amount,
+          updatedAt: serverTimestamp()
+        })
+        
+        // Lançar no financeiro
+        await this.addTransaction({
+          amount: debtData.amount,
+          description: `Quitação de dívida - ${debtData.playerName}`,
+          type: 'income',
+          category: 'quitacao_divida',
+          playerId: debtData.playerId,
+          playerName: debtData.playerName,
+          date: new Date().toISOString().split('T')[0]
+        })
+      } else {
+        // Quitar parcial
+        const newAmount = debtData.amount - paidAmount
+        await updateDoc(debtRef, {
+          amount: newAmount,
+          paidAmount: (debtData.paidAmount || 0) + paidAmount,
+          updatedAt: serverTimestamp()
+        })
+        
+        // Lançar no financeiro
+        await this.addTransaction({
+          amount: paidAmount,
+          description: `Pagamento parcial de dívida - ${debtData.playerName}`,
+          type: 'income',
+          category: 'quitacao_divida_parcial',
+          playerId: debtData.playerId,
+          playerName: debtData.playerName,
+          date: new Date().toISOString().split('T')[0]
+        })
+      }
+      
+      return { success: true }
+    } catch (error) {
+      console.error('Erro ao quitar dívida:', error)
+      throw error
+    }
+  },
+
+  async removeTransactionByPlayer(playerId, amount) {
+    try {
+      const q = query(
+        collection(db, COLLECTIONS.FINANCES),
+        where('playerId', '==', playerId),
+        where('amount', '==', parseFloat(amount)),
+        where('isAutoGenerated', '==', true),
+        orderBy('createdAt', 'desc'),
+        limit(1)
+      )
+      
+      const querySnapshot = await getDocs(q)
+      
+      if (!querySnapshot.empty) {
+        const transactionDoc = querySnapshot.docs[0]
+        await deleteDoc(transactionDoc.ref)
+        console.log('Transação automática removida para jogador:', playerId)
+        return { success: true }
+      } else {
+        console.log('Nenhuma transação automática encontrada para remover')
+        return { success: false, message: 'Transação não encontrada' }
+      }
+    } catch (error) {
+      console.error('Erro ao remover transação por jogador:', error)
+      throw error
+    }
+  },
+
+  async updateDebt(debtId, debtData) {
+    try {
+      const debtRef = doc(db, COLLECTIONS.DEBTS, debtId)
+      await updateDoc(debtRef, {
+        ...debtData,
+        updatedAt: serverTimestamp()
+      })
+      return { success: true }
+    } catch (error) {
+      console.error('Erro ao atualizar dívida:', error)
+      throw error
+    }
+  },
+
+  async deleteDebt(debtId) {
+    try {
+      const debtRef = doc(db, COLLECTIONS.DEBTS, debtId)
+      await deleteDoc(debtRef)
+      return { success: true }
+    } catch (error) {
+      console.error('Erro ao excluir dívida:', error)
+      throw error
+    }
+  },
+
+  async getDebtById(debtId) {
+    try {
+      const debtRef = doc(db, COLLECTIONS.DEBTS, debtId)
+      const debtDoc = await getDoc(debtRef)
+      if (debtDoc.exists()) {
+        return { id: debtDoc.id, ...debtDoc.data() }
+      }
+      return null
+    } catch (error) {
+      console.error('Erro ao buscar dívida:', error)
+      return null
+    }
+  }
+}
+
+export const initializeDefaultData = async () => {
+  try {
+    await settingsService.getSettings()
+    console.log('Configurações inicializadas')
+
+  } catch (error) {
+    console.error('Erro ao inicializar dados padrão:', error)
+  }
+}
+
+// Serviços de Escalação
+export const lineupService = {
+  async saveLineup(lineupData) {
+    try {
+      const docRef = await addDoc(collection(db, COLLECTIONS.LINEUPS), {
+        ...lineupData,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      })
+      return { id: docRef.id, ...lineupData }
+    } catch (error) {
+      console.error('Erro ao salvar escalação:', error)
+      throw error
+    }
+  },
+
+  async getCurrentLineup() {
+    try {
+      const q = query(
+        collection(db, COLLECTIONS.LINEUPS),
+        where('isActive', '==', true),
+        orderBy('createdAt', 'desc'),
+        limit(1)
+      )
+      const querySnapshot = await getDocs(q)
+
+      if (!querySnapshot.empty) {
+        const doc = querySnapshot.docs[0]
+        return { id: doc.id, ...doc.data() }
+      }
+
+      return null
+    } catch (error) {
+      console.error('Erro ao buscar escalação atual:', error)
+      return null
+    }
+  },
+
+  async updateLineup(lineupId, data) {
+    try {
+      const lineupRef = doc(db, COLLECTIONS.LINEUPS, lineupId)
+      await updateDoc(lineupRef, {
+        ...data,
+        updatedAt: serverTimestamp()
+      })
+      return data
+    } catch (error) {
+      console.error('Erro ao atualizar escalação:', error)
+      throw error
+    }
+  },
+
+  async setCaptain(userId, team) {
+    try {
+      const userRef = doc(db, COLLECTIONS.USERS, userId)
+      await updateDoc(userRef, {
+        isCaptain: true,
+        captainTeam: team,
+        updatedAt: serverTimestamp()
+      })
+      
+      return { success: true }
+    } catch (error) {
+      console.error('Erro ao definir capitão:', error)
+      throw error
+    }
+  },
+
+  onCurrentLineupChange(callback) {
+    return createUniqueListener('currentLineup', () => {
+      const q = query(
+        collection(db, COLLECTIONS.LINEUPS),
+        where('isActive', '==', true),
+        orderBy('createdAt', 'desc'),
+        limit(1)
+      )
+
+      return onSnapshot(
+        q,
+        (snapshot) => {
+          if (!snapshot.empty) {
+            const doc = snapshot.docs[0]
+            callback({ id: doc.id, ...doc.data() })
+          } else {
+            callback(null)
+          }
+        },
+        (error) => {
+          console.error('Erro no listener de escalação:', error)
+        }
+      )
+    })
+  },
+
+  async clearCurrentLineup() {
+    try {
+      const q = query(collection(db, COLLECTIONS.LINEUPS), where('isActive', '==', true))
+      const querySnapshot = await getDocs(q)
+      
+      const batch = []
+      querySnapshot.docs.forEach(doc => {
+        batch.push(updateDoc(doc.ref, { 
+          isActive: false, 
+          matchStarted: false,
+          updatedAt: serverTimestamp() 
+        }))
+      })
+      
+      await Promise.all(batch)
+      return { success: true }
+    } catch (error) {
+      console.error('Erro ao limpar escalação:', error)
+      throw error
+    }
+  }
+}
+
+// Serviços de Placar
+export const scoreboardService = {
+  async saveScore(scoreData) {
+    try {
+      const docRef = await addDoc(collection(db, COLLECTIONS.SCOREBOARDS), {
+        ...scoreData,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      })
+      return { id: docRef.id, ...scoreData }
+    } catch (error) {
+      console.error('Erro ao salvar placar:', error)
+      throw error
+    }
+  },
+
+  async getCurrentScore() {
+    try {
+      const q = query(
+        collection(db, COLLECTIONS.SCOREBOARDS),
+        where('isActive', '==', true),
+        orderBy('createdAt', 'desc'),
+        limit(1)
+      )
+      const querySnapshot = await getDocs(q)
+
+      if (!querySnapshot.empty) {
+        const doc = querySnapshot.docs[0]
+        return { id: doc.id, ...doc.data() }
+      }
+
+      return null
+    } catch (error) {
+      console.error('Erro ao buscar placar atual:', error)
+      return null
+    }
+  },
+
+  async updateScore(scoreIdOrData, data) {
+    try {
+      if (data === undefined) {
+        data = scoreIdOrData
+        
+        const currentScore = await this.getCurrentScore()
+        
+        if (currentScore) {
+          const scoreRef = doc(db, COLLECTIONS.SCOREBOARDS, currentScore.id)
+          await updateDoc(scoreRef, {
+            ...data,
+            updatedAt: serverTimestamp()
+          })
+        } else {
+          const docRef = await addDoc(collection(db, COLLECTIONS.SCOREBOARDS), {
+            ...data,
+            isActive: true,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp()
+          })
+          return { id: docRef.id, ...data }
+        }
+        
+        return data
+      } else {
+        const scoreRef = doc(db, COLLECTIONS.SCOREBOARDS, scoreIdOrData)
+        await updateDoc(scoreRef, {
+          ...data,
+          updatedAt: serverTimestamp()
+        })
+        return data
+      }
+    } catch (error) {
+      console.error('Erro ao atualizar placar:', error)
+      throw error
+    }
+  },
+
+  async clearScore() {
+    try {
+      const q = query(collection(db, COLLECTIONS.SCOREBOARDS), where('isActive', '==', true))
+      const querySnapshot = await getDocs(q)
+      
+      const batch = []
+      querySnapshot.docs.forEach(doc => {
+        batch.push(updateDoc(doc.ref, { isActive: false, updatedAt: serverTimestamp() }))
+      })
+      
+      await Promise.all(batch)
+      return { success: true }
+    } catch (error) {
+      console.error('Erro ao limpar placar:', error)
+      throw error
+    }
+  },
+
+  onCurrentScoreChange(callback) {
+    return createUniqueListener('currentScore', () => {
+      const q = query(
+        collection(db, COLLECTIONS.SCOREBOARDS),
+        where('isActive', '==', true),
+        orderBy('createdAt', 'desc'),
+        limit(1)
+      )
+
+      return onSnapshot(
+        q,
+        (snapshot) => {
+          if (!snapshot.empty) {
+            const doc = snapshot.docs[0]
+            callback({ id: doc.id, ...doc.data() })
+          } else {
+            callback(null)
+          }
+        },
+        (error) => {
+          console.error('Erro no listener de placar:', error)
+        }
+      )
+    })
+  },
+
+  async saveMatchStats(matchStats) {
+    try {
+      const cleanMatchStats = {
+        ...matchStats,
+        goals: (matchStats.goals || []).filter(goal => goal && goal.playerId && goal.playerName),
+        assists: (matchStats.assists || []).filter(assist => assist && assist.playerId && assist.playerName),
+        playerStats: (matchStats.playerStats || []).map(stat => {
+          if (stat.isGuest) {
+            // Corrigir ID de convidado para evitar barras e caracteres inválidos
+            const guestId = `guest_${stat.playerName.replace(/[\s\/]/g, "_").toLowerCase()}`;
+            return { ...stat, playerId: guestId };
+          }
+          return stat;
+        }).filter(stat => stat.playerId && stat.playerName),
+        players: (matchStats.players || []).map(player => {
+          if (player.isGuest) {
+            // Corrigir ID de convidado para evitar barras e caracteres inválidos
+            const guestId = `guest_${player.name.replace(/[\s\/]/g, '_').toLowerCase()}_${matchStats.matchDate ? matchStats.matchDate.split('T')[0] : Date.now()}`;
+            return { ...player, id: guestId };
+          }
+          return player;
+        }).filter(player => player.id && player.name),
+        finalScore: {
+          brazukas: matchStats.finalScore?.brazukas || 0,
+          hermanos: matchStats.finalScore?.hermanos || 0
+        },
+        matchDate: matchStats.matchDate || new Date().toISOString(),
+        duration: matchStats.duration || '0 min'
+      }
+
+      // Aplicar estatísticas diretamente ao ranking apenas para jogadores NÃO convidados
+      const brazukasScore = cleanMatchStats.finalScore?.brazukas || 0;
+      const hermanosScore = cleanMatchStats.finalScore?.hermanos || 0;
+
+      for (const player of cleanMatchStats.players) {
+        if (!player.isGuest) {
+          const pStats = cleanMatchStats.playerStats.find(ps => ps.playerId === player.id);
+          if (pStats) {
+            // Determinar vitória/empate/derrota
+            const isBrazukas = player.team === 'brazukas';
+            const win = isBrazukas ? brazukasScore > hermanosScore : hermanosScore > brazukasScore;
+            const draw = brazukasScore === hermanosScore;
+            const loss = isBrazukas ? brazukasScore < hermanosScore : hermanosScore < brazukasScore;
+
+            await statsService.addStatsToUserRanking(player.id, {
+              goals: pStats.goals || 0,
+              assists: pStats.assists || 0,
+              saves: pStats.saves || 0,
+              win,
+              draw,
+              loss
+            });
+            await statsService.addStatsToLastMatch(player.id, {
+              goals: pStats.goals || 0,
+              assists: pStats.assists || 0,
+              saves: pStats.saves || 0,
+              playerName: player.name,
+              playerPosition: player.position
+            });
+          }
+        }
+      }
+
+      const docRef = await addDoc(collection(db, COLLECTIONS.MATCH_STATS), {
+        ...cleanMatchStats,
+        status: 'applied',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      })
+      return { id: docRef.id, ...cleanMatchStats }
+    } catch (error) {
+      console.error('Erro ao salvar estatísticas da partida:', error)
+      throw error
+    }
+  },
+
+  async getLastMatchStatsForPlayer(playerId) {
+    try {
+      const q = query(
+        collection(db, COLLECTIONS.MATCH_STATS),
+        where("playerStats.playerId", "==", playerId),
+        orderBy("createdAt", "desc"),
+        limit(1)
+      );
+      const querySnapshot = await getDocs(q);
+
+      if (!querySnapshot.empty) {
+        const docData = querySnapshot.docs[0].data();
+        const playerStats = docData.playerStats.find(stat => stat.playerId === playerId);
+        return playerStats || null;
+      }
+      return null;
+    } catch (error) {
+      console.error("Erro ao buscar estatísticas do último jogo para o jogador:", error);
+      return null;
+    }
+  },
+
+  async clearLastMatchStats() {
+    try {
+      const usersRef = collection(db, COLLECTIONS.USERS)
+      const querySnapshot = await getDocs(usersRef)
+      
+      const batch = []
+      querySnapshot.docs.forEach(doc => {
+        batch.push(updateDoc(doc.ref, { 
+          lastMatchStats: {
+            goals: 0,
+            assists: 0,
+            saves: 0
+          },
+          updatedAt: serverTimestamp() 
+        }))
+      })
+      
+      await Promise.all(batch)
+      return { success: true }
+    } catch (error) {
+      console.error('Erro ao limpar estatísticas da última partida:', error)
+      throw error
+    }
+  },
+
+  async getLastMatchStats() {
+    try {
+      const q = query(
+        collection(db, COLLECTIONS.MATCH_STATS),
+        orderBy('createdAt', 'desc'),
+        limit(1)
+      )
+      const querySnapshot = await getDocs(q)
+
+      if (!querySnapshot.empty) {
+        const doc = querySnapshot.docs[0]
+        return { id: doc.id, ...doc.data() }
+      }
+
+      return null
+    } catch (error) {
+      console.error('Erro ao buscar estatísticas da última partida:', error)
+      return null
+    }
+  },
+
+  async updateLastMatchPodium() {
+    try {
+      const lastMatchStats = await this.getLastMatchStats();
+      if (!lastMatchStats || !lastMatchStats.playerStats) return null;
+
+      const allPlayersStats = lastMatchStats.playerStats.map(ps => ({
+        ...ps,
+        profileImageUrl: lastMatchStats.players.find(p => p.id === ps.playerId)?.profileImageUrl || getProfileImageByPosition(lastMatchStats.players.find(p => p.id === ps.playerId)?.position || 'Jogador'),
+        position: lastMatchStats.players.find(p => p.id === ps.playerId)?.position || 'Jogador'
+      }));
+
+      const goleador = allPlayersStats.sort((a, b) => b.goals - a.goals)[0];
+      const maestroPifador = allPlayersStats.sort((a, b) => b.assists - a.assists)[0];
+      const muralha = allPlayersStats.sort((a, b) => b.saves - a.saves)[0];
+
+      const podium = {
+        goleador: goleador && goleador.goals > 0 ? goleador : null,
+        maestroPifador: maestroPifador && maestroPifador.assists > 0 ? maestroPifador : null,
+        muralha: muralha && muralha.saves > 0 ? muralha : null,
+      };
+
+      const podiumRef = doc(db, COLLECTIONS.PODIUM, 'lastMatch');
+      await setDoc(podiumRef, {
+        ...podium,
+        updatedAt: serverTimestamp()
+      }, { merge: true });
+
+      return podium;
+    } catch (error) {
+      console.error('Erro ao atualizar pódio da última partida:', error);
+      return null;
+    }
+  },
+
+  async getLastMatchPodium() {
+    try {
+      const podiumRef = doc(db, COLLECTIONS.PODIUM, 'lastMatch');
+      const podiumDoc = await getDoc(podiumRef);
+      
+      if (podiumDoc.exists()) {
+        return podiumDoc.data();
+      }
+
+      const lastMatchStats = await this.getLastMatchStats();
+      if (!lastMatchStats || !lastMatchStats.playerStats) return null;
+
+      const allPlayersStats = lastMatchStats.playerStats.map(ps => ({
+        ...ps,
+        profileImageUrl: lastMatchStats.players.find(p => p.id === ps.playerId)?.profileImageUrl || getProfileImageByPosition(lastMatchStats.players.find(p => p.id === ps.playerId)?.position || 'Jogador'),
+        position: lastMatchStats.players.find(p => p.id === ps.playerId)?.position || 'Jogador'
+      }));
+
+      const goleador = allPlayersStats.sort((a, b) => b.goals - a.goals)[0];
+      const maestroPifador = allPlayersStats.sort((a, b) => b.assists - a.assists)[0];
+      const muralha = allPlayersStats.sort((a, b) => b.saves - a.saves)[0];
+
+      return {
+        goleador: goleador && goleador.goals > 0 ? goleador : null,
+        maestroPifador: maestroPifador && maestroPifador.assists > 0 ? maestroPifador : null,
+        muralha: muralha && muralha.saves > 0 ? muralha : null,
+      };
+    } catch (error) {
+      console.error('Erro ao buscar pódio da última partida:', error);
+      return null;
+    }
+  }
+}
+
+// Serviços de Chat da Escalação
+export const lineupChatService = {
+  async sendMessage(messageData) {
+    try {
+      const docRef = await addDoc(collection(db, COLLECTIONS.LINEUP_CHAT), {
+        ...messageData,
+        timestamp: serverTimestamp(),
+        createdAt: serverTimestamp()
+      })
+      return { id: docRef.id, ...messageData }
+    } catch (error) {
+      console.error('Erro ao enviar mensagem:', error)
+      throw error
+    }
+  },
+
+  async getMessages(limit = 50) {
+    try {
+      const q = query(
+        collection(db, COLLECTIONS.LINEUP_CHAT),
+        orderBy('timestamp', 'desc'),
+        limit(limit)
+      )
+      const querySnapshot = await getDocs(q)
+      
+      const messages = []
+      querySnapshot.forEach((doc) => {
+        messages.push({ id: doc.id, ...doc.data() })
+      })
+      
+      return messages.reverse()
+    } catch (error) {
+      console.error('Erro ao buscar mensagens:', error)
+      return []
+    }
+  },
+
+  onMessagesChange(callback) {
+    return createUniqueListener('lineupChat', () => {
+      const q = query(collection(db, COLLECTIONS.LINEUP_CHAT), orderBy('timestamp', 'asc'))
+
+      return onSnapshot(
+        q,
+        (snapshot) => {
+          const messages = []
+          snapshot.forEach((doc) => {
+            messages.push({ id: doc.id, ...doc.data() })
+          })
+          
+          callback(messages)
+        },
+        (error) => {
+          console.error('Erro no listener de chat:', error)
+          callback([])
+        }
+      )
+    })
+  },
+
+  async clearChat() {
+    try {
+      const q = query(collection(db, COLLECTIONS.LINEUP_CHAT))
+      const querySnapshot = await getDocs(q)
+      
+      const batch = []
+      querySnapshot.docs.forEach((doc) => {
+        batch.push(deleteDoc(doc.ref))
+      })
+      
+      await Promise.all(batch)
+      return { success: true }
+    } catch (error) {
+      console.error('Erro ao limpar chat:', error)
+      throw error
+    }
+  }
+}
+
+
+
+
+
+
+
+
+
+
+COLLECTIONS.TEAM_STATS = 'teamStats';
+
+export const teamStatsService = {
+  async getTeamStats() {
+    try {
+      const teamStatsRef = doc(db, COLLECTIONS.TEAM_STATS, 'main');
+      const teamStatsDoc = await getDoc(teamStatsRef);
+
+      if (teamStatsDoc.exists()) {
+        return { id: teamStatsDoc.id, ...teamStatsDoc.data() };
+      } else {
+        const defaultStats = {
+          brazukas: {
+            goalsFor: 0,
+            goalsAgainst: 0,
+            wins: 0,
+            losses: 0,
+            draws: 0,
+          },
+          hermanos: {
+            goalsFor: 0,
+            goalsAgainst: 0,
+            wins: 0,
+            losses: 0,
+            draws: 0,
+          },
+          createdAt: serverTimestamp(),
+        };
+        await setDoc(teamStatsRef, defaultStats, { merge: true });
+        return { id: 'main', ...defaultStats };
+      }
+    } catch (error) {
+      console.error('Erro ao buscar estatísticas dos times:', error);
+      throw error;
+    }
+  },
+
+  async updateTeamStats(team, data) {
+    try {
+      const teamStatsRef = doc(db, COLLECTIONS.TEAM_STATS, 'main');
+      const teamStatsDoc = await getDoc(teamStatsRef);
+      let currentStats = teamStatsDoc.exists() ? teamStatsDoc.data() : {};
+
+      // Força a temporada 2026 para novos registros a partir de agora
+      const currentYear = new Date().getFullYear();
+      const seasonKey = currentYear >= 2026 ? `season_${currentYear}` : 'season_2026';
+      
+      const currentTeamStats = currentStats[team] || {};
+      const currentSeasonStats = currentStats[`${team}_${seasonKey}`] || { goalsFor: 0, goalsAgainst: 0, wins: 0, losses: 0, draws: 0 };
+
+      const updatedTeamStats = {
+        goalsFor: (currentTeamStats.goalsFor || 0) + (data.goalsFor || 0),
+        goalsAgainst: (currentTeamStats.goalsAgainst || 0) + (data.goalsAgainst || 0),
+        wins: (currentTeamStats.wins || 0) + (data.wins || 0),
+        losses: (currentTeamStats.losses || 0) + (data.losses || 0),
+        draws: (currentTeamStats.draws || 0) + (data.draws || 0),
+      };
+
+      const updatedSeasonStats = {
+        goalsFor: (currentSeasonStats.goalsFor || 0) + (data.goalsFor || 0),
+        goalsAgainst: (currentSeasonStats.goalsAgainst || 0) + (data.goalsAgainst || 0),
+        wins: (currentSeasonStats.wins || 0) + (data.wins || 0),
+        losses: (currentSeasonStats.losses || 0) + (data.losses || 0),
+        draws: (currentSeasonStats.draws || 0) + (data.draws || 0),
+      };
+
+      await setDoc(teamStatsRef, {
+        [team]: updatedTeamStats,
+        [`${team}_${seasonKey}`]: updatedSeasonStats,
+        updatedAt: serverTimestamp(),
+      }, { merge: true });
+      return { success: true };
+    } catch (error) {
+      console.error('Erro ao atualizar estatísticas do time:', error);
+      throw error;
+    }
+  },
+
+  onTeamStatsChange(callback) {
+    return createUniqueListener('teamStats', () => {
+      const teamStatsRef = doc(db, COLLECTIONS.TEAM_STATS, 'main');
+      return onSnapshot(
+        teamStatsRef,
+        (docSnap) => {
+          if (docSnap.exists()) {
+            callback({ id: docSnap.id, ...docSnap.data() });
+          } else {
+            callback(null);
+          }
+        },
+        (error) => {
+          console.error('Erro no listener de estatísticas dos times:', error);
+          callback(null);
+        }
+      );
+    });
+  },
+};
+
+
+
+COLLECTIONS.GOALKEEPER_STATS = 'goalkeeperStats';
+
+export const goalkeeperStatsService = {
+  async getGoalkeeperStats(goalkeeperId) {
+    try {
+      const statsRef = doc(db, COLLECTIONS.GOALKEEPER_STATS, goalkeeperId);
+      const statsDoc = await getDoc(statsRef);
+
+      if (statsDoc.exists()) {
+        return { id: statsDoc.id, ...statsDoc.data() };
+      } else {
+        const defaultStats = {
+          penaltiesDefended: 0,
+          penaltiesSuffered: 0,
+          createdAt: serverTimestamp(),
+        };
+        await setDoc(statsRef, defaultStats, { merge: true });
+        return { id: goalkeeperId, ...defaultStats };
+      }
+    } catch (error) {
+      console.error('Erro ao buscar estatísticas do goleiro:', error);
+      throw error;
+    }
+  },
+
+  async updateGoalkeeperStats(goalkeeperId, data) {
+    try {
+      const statsRef = doc(db, COLLECTIONS.GOALKEEPER_STATS, goalkeeperId);
+      await setDoc(statsRef, {
+        penaltiesDefended: increment(data.penaltiesDefended || 0),
+        penaltiesSuffered: increment(data.penaltiesSuffered || 0),
+        updatedAt: serverTimestamp(),
+      }, { merge: true });
+      return { success: true };
+    } catch (error) {
+      console.error('Erro ao atualizar estatísticas do goleiro:', error);
+      throw error;
+    }
+  },
+
+  async incrementPenaltiesDefended(goalkeeperId) {
+    try {
+      const statsRef = doc(db, COLLECTIONS.GOALKEEPER_STATS, goalkeeperId);
+      const statsDoc = await getDoc(statsRef);
+      let currentStats = statsDoc.exists() ? statsDoc.data() : { penaltiesDefended: 0, penaltiesSuffered: 0 };
+      await updateDoc(statsRef, {
+        penaltiesDefended: (currentStats.penaltiesDefended || 0) + 1,
+        penaltiesSuffered: (currentStats.penaltiesSuffered || 0) + 1,
+        updatedAt: serverTimestamp(),
+      }, { merge: true });
+      return { success: true };
+    } catch (error) {
+      console.error('Erro ao incrementar pênaltis defendidos:', error);
+      throw error;
+    }
+  },
+
+  async incrementPenaltiesSuffered(goalkeeperId) {
+    try {
+      const statsRef = doc(db, COLLECTIONS.GOALKEEPER_STATS, goalkeeperId);
+      const statsDoc = await getDoc(statsRef);
+      let currentStats = statsDoc.exists() ? statsDoc.data() : { penaltiesDefended: 0, penaltiesSuffered: 0 };
+      await updateDoc(statsRef, {
+        penaltiesSuffered: (currentStats.penaltiesSuffered || 0) + 1,
+        updatedAt: serverTimestamp(),
+      }, { merge: true });
+      return { success: true };
+    } catch (error) {
+      console.error('Erro ao incrementar pênaltis sofridos:', error);
+      throw error;
+    }
+  },
+
+  onGoalkeeperStatsChange(callback) {
+    return createUniqueListener('goalkeeperStats', () => {
+      const q = query(collection(db, COLLECTIONS.GOALKEEPER_STATS));
+      return onSnapshot(
+        q,
+        (snapshot) => {
+          const stats = {};
+          snapshot.docs.forEach(doc => {
+            stats[doc.id] = doc.data();
+          });
+          callback(stats);
+        },
+        (error) => {
+          console.error('Erro no listener de estatísticas de goleiros:', error);
+          callback({});
+        }
+      );
+    });
+  },
+
+  async getAllGoalkeeperStats() {
+    try {
+      const querySnapshot = await getDocs(collection(db, COLLECTIONS.GOALKEEPER_STATS));
+      const stats = {};
+      querySnapshot.docs.forEach(doc => {
+        stats[doc.id] = doc.data();
+      });
+      return stats;
+    } catch (error) {
+      console.error('Erro ao buscar todas as estatísticas de goleiros:', error);
+      throw error;
+    }
+  },
+};
+
+COLLECTIONS.PENALTY_EVENTS = 'penaltyEvents';
+
+export const penaltyEventService = {
+  async addPenaltyEvent(eventData) {
+    try {
+      const docRef = await addDoc(collection(db, COLLECTIONS.PENALTY_EVENTS), {
+        ...eventData,
+        createdAt: serverTimestamp(),
+      });
+      return { id: docRef.id, ...eventData };
+    } catch (error) {
+      console.error('Erro ao adicionar evento de pênalti:', error);
+      throw error;
+    }
+  },
+};
+
+
