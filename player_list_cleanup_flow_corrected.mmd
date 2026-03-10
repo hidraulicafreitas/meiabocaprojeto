@@ -1,0 +1,47 @@
+flowchart TD
+    A[Início do Processo de Verificação] --> B[Obter Configurações Atuais]
+    B --> C[Calcular Data/Hora de Abertura da Lista]
+    C --> D[Calcular Data/Hora de Abertura para Convidados]
+    D --> E[Calcular Data/Hora da Partida]
+    E --> F[Calcular Tempo de Fechamento Automático]
+    F --> G[Verificar se agora >= abertura da lista OU agora >= abertura convidados]
+    
+    G --> H{Passou do horário de abertura?}
+    H -->|Sim| I[Verificar fechamento automático]
+    H -->|Não| J[Lista deve estar fechada]
+    
+    I --> K{Passou do horário da partida + autoCloseHours?}
+    K -->|Sim| L[shouldAutoClose = true]
+    K -->|Não| M[shouldAutoClose = false]
+    
+    L --> N[finalIsListOpen = false]
+    M --> O[finalIsListOpen = true]
+    J --> N
+    
+    N --> P{finalIsListOpen é false?}
+    O --> Q{finalIsListOpen é false?}
+    
+    P -->|Sim| R[EXECUTAR LIMPEZA DA LISTA]
+    P -->|Não| S[Não executar limpeza]
+    Q -->|Sim| R
+    Q -->|Não| S
+    
+    R --> T[Obter lista atual de jogadores]
+    T --> U[Filtrar apenas jogadores com isAdmin = true]
+    U --> V[Filtrar lista de espera apenas com isAdmin = true]
+    V --> W[Atualizar banco de dados com listas filtradas]
+    W --> X[Limpeza concluída - apenas admins permanecem]
+    
+    S --> Y[Atualizar isListOpen no estado]
+    X --> Y
+    Y --> Z[Fim do Processo]
+
+    style R fill:#ff6b6b,stroke:#d63031,stroke-width:3px,color:#fff
+    style X fill:#00b894,stroke:#00a085,stroke-width:2px,color:#fff
+    style P fill:#fdcb6e,stroke:#e17055,stroke-width:2px
+    style Q fill:#fdcb6e,stroke:#e17055,stroke-width:2px
+    style N fill:#ff7675,stroke:#d63031,stroke-width:2px
+    
+    classDef highlight fill:#74b9ff,stroke:#0984e3,stroke-width:2px
+    class A,B,C,D,E,F,G highlight
+

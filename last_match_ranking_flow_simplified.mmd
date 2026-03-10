@@ -1,0 +1,28 @@
+graph TD
+    A[Partida Finalizada em MainApp.jsx] --> B{Chamada a scoreboardService.saveMatchStats}
+    B --> C[Dados da partida salvos em Firestore: matchStats]
+    C --> D{Chamada a scoreboardService.updateLastMatchPodium}
+    D --> E[Pódio da última partida salvo em Firestore: podium/lastMatch]
+    E --> F{Chamada a statsService.addStatsToUserRanking}
+    F --> G[Estatísticas totais do jogador atualizadas em Firestore: users]
+    G --> H{Chamada a statsService.addStatsToLastMatch}
+    H --> I[Estatísticas da última partida do jogador atualizadas em Firestore: users]
+
+    subgraph "Visualização no Ranking.jsx"
+        J[Componente Ranking é renderizado] --> K[Recebe prop `players` (inclui `lastMatchStats`)]
+        K --> L[Usuário seleciona "Última Partida"]
+        L --> M[Filtra jogadores com `lastMatchStats`]
+        M --> N[Exibe estatísticas da última partida]
+    end
+
+    I --> J
+    G --> J
+
+    style A fill:#ff6b6b,stroke:#c0392b,stroke-width:2px
+    style C fill:#3498db,stroke:#2980b9,stroke-width:2px
+    style E fill:#9b59b6,stroke:#8e44ad,stroke-width:2px
+    style G fill:#f1c40f,stroke:#f39c12,stroke-width:2px
+    style I fill:#e67e22,stroke:#d35400,stroke-width:2px
+    style N fill:#2ecc71,stroke:#27ae60,stroke-width:2px
+
+

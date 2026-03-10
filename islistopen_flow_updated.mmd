@@ -1,0 +1,45 @@
+graph TD
+    A[Início: Aplicação Carrega/MatchList Renderiza]
+    B[MatchList.jsx lê configurações de matchSettings]
+    C{Configurações essenciais existem?<br/>listOpenDayOfWeek, listOpenTime,<br/>dayOfWeek, matchTime}
+    D[Lista está FECHADA<br/>Exibe card 'Lista Fechada']
+    
+    E[Obter data/hora atual]
+    F[Calcular horário de abertura da lista]
+    G[Calcular horário da partida]
+    H[Calcular horário de fechamento automático<br/>partida + autoCloseListHours]
+    
+    I{Dia atual está no período<br/>entre abertura e partida?}
+    J{É o dia de abertura<br/>E hora atual < hora de abertura?}
+    K{É o dia da partida<br/>E hora atual >= hora de fechamento?}
+    
+    L[Lista está ABERTA<br/>Exibe interface da lista]
+    M[Lista está FECHADA<br/>Exibe card 'Lista Fechada']
+    
+    N[Verificação automática<br/>a cada minuto via useEffect]
+    
+    A --> B
+    B --> C
+    C -- Não --> D
+    C -- Sim --> E
+    E --> F
+    F --> G
+    G --> H
+    H --> I
+    I -- Sim --> J
+    J -- Sim --> M
+    J -- Não --> K
+    K -- Sim --> M
+    K -- Não --> L
+    I -- Não --> M
+    
+    L --> N
+    M --> N
+    N --> E
+    
+    style A fill:#e1f5fe
+    style L fill:#c8e6c9
+    style M fill:#ffcdd2
+    style D fill:#ffcdd2
+    style N fill:#fff3e0
+
